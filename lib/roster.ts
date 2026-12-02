@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type postgres from "postgres";
 import { sql, type Match, type Registration } from "./db.js";
 import { botLog, commandsChannelId, discord } from "./discord.js";
-import { lobbyMessage } from "./lobby.js";
+import { lobbyMessage, plusFriends } from "./lobby.js";
 import { cancellationFeeCents, feesFor, LEAVE_CUTOFF_HOURS, money } from "./pricing.js";
 import { payoutLine } from "./payouts.js";
 import { createCheckout, expireCheckout, getCheckout, refund as stripeRefund, stripeEnabled, stripeTestMode, type CheckoutSession } from "./stripe.js";
@@ -10,6 +10,7 @@ import { torontoLabel } from "./time.js";
 
 // Joining and leaving games (first come, first served):
 // - Claim & Pay holds a spot for HOLD_MINUTES while the player pays. If the game is full they join the waitlist.
+// - Bring friends does the same for up to MAX_PARTY spots (the player plus friends), paid together by the player.
 // - When a spot frees up, the next waitlisted player is DMed and gets it for OFFER_MINUTES.
 // - Paid players can leave until LEAVE_CUTOFF_HOURS before kickoff and are refunded minus a cancellation fee.
 // Payments: with STRIPE_SECRET_KEY set, each hold gets its own Stripe Checkout page and NasorAI checks Stripe
@@ -18,6 +19,7 @@ import { torontoLabel } from "./time.js";
 
 export const HOLD_MINUTES = 5;
 export const OFFER_MINUTES = 30; // fits inside a Stripe Checkout page's 31-minute life
+export const MAX_PARTY = 4; // the player plus up to 3 friends
 
 type Tx = postgres.TransactionSql;
 export interface Player {
@@ -54,6 +56,10 @@ const doneNote = () =>
   !stripeEnabled() ? "-# Test mode: no real money moved." : stripeTestMode() ? "-# Stripe test mode: no real money moved." : "";
 const modeNote = () => (!stripeEnabled() ? " (test mode, no real money moved)" : stripeTestMode() ? " (Stripe test mode)" : "");
 const lines = (...parts: string[]) => parts.filter(Boolean).join("\n");
+const spotsText = (n: number) => `${n} spot${n === 1 ? "" : "s"}`;
+/** " (you + 2 friends)" for a group, nothing for one person. */
+const withFriends = (n: number) => (n > 1 ? ` (you + ${n - 1} friend${n === 2 ? "" : "s"})` : "");
+const partyOf = (size: unknown) => Math.min(MAX_PARTY, Math.max(1, Math.floor(Number(size)) || 1));
 
 /**
  * Runs `action` with the game locked so two players can't take the same spot, after tidying it up
@@ -89,14 +95,15 @@ const releaseHold = (tx: Tx, regId: number) => tx`
   UPDATE registrations SET status = 'CANCELLED', hold_expires_at = NULL, checkout_url = NULL, left_at = ${new Date()} WHERE id = ${regId}`;
 
 /** Gives a held spot its own Stripe Checkout page (when Stripe is on). Returns the page's link. */
-async function attachCheckout(tx: Tx, match: Match, userId: string, holdUntil: Date): Promise<string | null> {
+async function attachCheckout(tx: Tx, match: Match, userId: string, holdUntil: Date, spots: number): Promise<string | null> {
   if (!stripeEnabled()) return null;
   const session = await createCheckout({
     matchId: match.match_id,
     userId,
     amountCents: match.checkout_price_cents,
-    description: `NASORY Runs · Match #${match.match_id} · ${title(match)} · ${when(match)}`,
-    holdKey: `hold-${match.match_id}-${userId}-${holdUntil.getTime()}`,
+    spots,
+    description: `NASORY Runs · Match #${match.match_id} · ${title(match)} · ${when(match)}${spots > 1 ? " · per spot" : ""}`,
+    holdKey: `hold-${match.match_id}-${userId}-${holdUntil.getTime()}-${spots}`,
   });
   await tx`
     UPDATE registrations SET stripe_session_id = ${session.id}, checkout_url = ${session.url}
@@ -130,25 +137,28 @@ async function checkOpenCheckouts(tx: Tx, match: Match, fx: Effects) {
  */
 async function recordStripePayment(tx: Tx, match: Match, userId: string, session: CheckoutSession, fx: Effects): Promise<"confirmed" | "refunded" | "already"> {
   const intent = session.payment_intent!;
-  const amount = session.amount_total ?? match.checkout_price_cents;
+  const spots = partyOf(session.metadata.spots);
+  const amount = session.amount_total ?? match.checkout_price_cents * spots;
   const inserted = await tx`
-    INSERT INTO payments (match_id, discord_user_id, kind, amount_cents, provider, reference)
-    VALUES (${match.match_id}, ${userId}, 'PAYMENT', ${amount}, 'STRIPE', ${intent})
+    INSERT INTO payments (match_id, discord_user_id, kind, amount_cents, provider, reference, spots)
+    VALUES (${match.match_id}, ${userId}, 'PAYMENT', ${amount}, 'STRIPE', ${intent}, ${spots})
     ON CONFLICT DO NOTHING RETURNING id`;
   if (!inserted.length) return "already";
 
+  // A held group already counts in takenSpots, so only the difference has to fit.
   const reg = await registrationOf(tx, match.match_id, userId);
+  const held = reg?.status === "PENDING" ? reg.party_size : 0;
   const canTake =
     match.status === "OPEN" && !started(match) && reg?.status !== "CONFIRMED" &&
-    (reg?.status === "PENDING" || (await takenSpots(tx, match.match_id)) < match.max_players);
+    (await takenSpots(tx, match.match_id)) - held + spots <= match.max_players;
   if (canTake) {
     await tx`
-      UPDATE registrations SET status = 'CONFIRMED', hold_expires_at = NULL, checkout_url = NULL, paid_at = ${new Date()}, left_at = NULL
+      UPDATE registrations SET status = 'CONFIRMED', party_size = ${spots}, hold_expires_at = NULL, checkout_url = NULL, paid_at = ${new Date()}, left_at = NULL
       WHERE match_id = ${match.match_id} AND discord_user_id = ${userId}`;
     fx.changed = true;
-    fx.dms.push({ userId, content: receipt(match, amount), components: leaveButton(match) });
+    fx.dms.push({ userId, content: receipt(match, amount, spots), components: leaveButton(match) });
     const { hostFeeCents } = feesFor(match.base_price_cents, match.checkout_price_cents);
-    fx.logs.push(`💳 <@${userId}> paid ${money(amount)} for Match #${match.match_id} (Stripe${stripeTestMode() ? " test" : ""}) · host fee ${money(hostFeeCents)} for <@${match.created_by}>`);
+    fx.logs.push(`💳 <@${userId}> paid ${money(amount)} for ${spotsText(spots)} in Match #${match.match_id} (Stripe${stripeTestMode() ? " test" : ""}) · host fee ${money(hostFeeCents * spots)} for <@${match.created_by}>`);
     return "confirmed";
   }
 
@@ -171,34 +181,38 @@ const leaveButton = (match: Match) => [
   { type: 1, components: [{ type: 2, style: 4, label: "Leave Match", custom_id: `leave:${match.match_id}` }] },
 ];
 
-function receipt(match: Match, amountCents: number): string {
+function receipt(match: Match, amountCents: number, spots: number): string {
   return lines(
-    `✅ **You're in!** ${title(match)}, ${when(match)}.`,
-    `Paid ${money(amountCents)}. Need to drop out? Press **Leave Match** on the game up to ${LEAVE_CUTOFF_HOURS} hours before kickoff.`,
+    `✅ **You're in${withFriends(spots)}!** ${title(match)}, ${when(match)}.`,
+    `Paid ${money(amountCents)}${spots > 1 ? ` for ${spotsText(spots)}` : ""}. Need to drop out? Press **Leave Match** on the game up to ${LEAVE_CUTOFF_HOURS} hours before kickoff.`,
     doneNote(),
   );
 }
 
+/** Offers free spots down the waitlist, in order, to each player whose whole group fits. */
 async function offerFreeSpots(tx: Tx, match: Match, fx: Effects) {
   if (match.status !== "OPEN" || started(match)) return;
-  const free = match.max_players - (await takenSpots(tx, match.match_id));
+  let free = match.max_players - (await takenSpots(tx, match.match_id));
   if (free <= 0) return;
+  const waiting = await tx<{ id: number; discord_user_id: string; party_size: number }[]>`
+    SELECT id, discord_user_id, party_size FROM registrations WHERE match_id = ${match.match_id} AND status = 'WAITLIST' ORDER BY created_at`;
   const until = minutesFromNow(OFFER_MINUTES);
-  const offered = await tx<{ discord_user_id: string }[]>`
-    UPDATE registrations SET status = 'PENDING', offered_at = ${new Date()}, hold_expires_at = ${until}
-    WHERE id IN (SELECT id FROM registrations WHERE match_id = ${match.match_id} AND status = 'WAITLIST' ORDER BY created_at LIMIT ${free})
-    RETURNING discord_user_id`;
-  for (const o of offered) {
-    await attachCheckout(tx, match, o.discord_user_id, until);
-    fx.logs.push(`📋 Offered a freed spot in Match #${match.match_id} to <@${o.discord_user_id}> from the waitlist`);
+  for (const w of waiting) {
+    if (free <= 0) break;
+    if (w.party_size > free) continue; // a group too big for what's free keeps its place in line
+    await tx`UPDATE registrations SET status = 'PENDING', offered_at = ${new Date()}, hold_expires_at = ${until} WHERE id = ${w.id}`;
+    free -= w.party_size;
+    await attachCheckout(tx, match, w.discord_user_id, until, w.party_size);
+    fx.logs.push(`📋 Offered ${w.party_size > 1 ? `${spotsText(w.party_size)}` : "a freed spot"} in Match #${match.match_id} to <@${w.discord_user_id}> from the waitlist`);
+    fx.changed = true;
+    fx.offers.push(w.discord_user_id);
   }
-  if (offered.length) fx.changed = true;
-  fx.offers.push(...offered.map((r) => r.discord_user_id));
 }
 
+/** Spots paid for or held, counting each player's friends. */
 async function takenSpots(tx: Tx, matchId: number): Promise<number> {
   const [{ n }] = await tx<{ n: number }[]>`
-    SELECT count(*)::int AS n FROM registrations WHERE match_id = ${matchId} AND status IN ('CONFIRMED', 'PENDING')`;
+    SELECT coalesce(sum(party_size), 0)::int AS n FROM registrations WHERE match_id = ${matchId} AND status IN ('CONFIRMED', 'PENDING')`;
   return n;
 }
 
@@ -244,15 +258,18 @@ function closedText(match: Match): string {
   return "This game has started, so the roster is closed.";
 }
 
-function payPrompt(match: Match, holdUntil: Date | string, offered: boolean, checkoutUrl: string | null): Result {
-  const price = money(match.checkout_price_cents);
+function payPrompt(match: Match, holdUntil: Date | string, offered: boolean, checkoutUrl: string | null, spots: number): Result {
+  const price = money(match.checkout_price_cents * spots);
+  const what = spots > 1 ? `${spots} spots` : "A spot";
   const payButton = checkoutUrl
     ? { type: 2, style: 5, label: `Pay ${price}`, url: checkoutUrl }
     : { type: 2, style: 3, label: `Pay ${price} (test)`, custom_id: `pay:${match.match_id}` };
   return {
     content: lines(
-      offered ? `🎉 **A spot opened up for you** in ${title(match)}, ${when(match)}.` : `⏳ **Spot held for you** in ${title(match)}, ${when(match)}.`,
-      `Pay by <t:${unix(holdUntil)}:t> (<t:${unix(holdUntil)}:R>) to lock it in, or it goes to the next person.` +
+      offered
+        ? `🎉 **${what} opened up for you${withFriends(spots)}** in ${title(match)}, ${when(match)}.`
+        : `⏳ **${spots > 1 ? `${spots} spots held` : "Spot held"} for you${withFriends(spots)}** in ${title(match)}, ${when(match)}.`,
+      `Pay ${price}${spots > 1 ? ` (${money(match.checkout_price_cents)} × ${spots})` : ""} by <t:${unix(holdUntil)}:t> (<t:${unix(holdUntil)}:R>) to lock ${spots > 1 ? "them" : "it"} in, or ${spots > 1 ? "they go" : "it goes"} to the next person.` +
         (checkoutUrl ? " Pay opens Stripe's secure checkout; you'll get a DM once it goes through." : ""),
       paymentNote(),
     ),
@@ -262,33 +279,87 @@ function payPrompt(match: Match, holdUntil: Date | string, offered: boolean, che
   };
 }
 
-/** Claim & Pay on the lobby: hold a spot, or join the waitlist when the game is full. */
-export function claim(matchId: number, player: Player): Promise<Result> {
+/**
+ * Claim & Pay on the lobby, or a number from Bring friends (`people`, 1 to 4, the player included): hold the spots,
+ * or join the waitlist when they don't all fit. Picking a different number while holding or waitlisted changes it;
+ * without a number, a player already holding or waitlisted keeps theirs (and a new one claims just themselves).
+ */
+export function claim(matchId: number, player: Player, people?: number): Promise<Result> {
   return withGame(matchId, async (tx, match, fx) => {
     if (match.status !== "OPEN" || started(match)) return { content: closedText(match) };
     const reg = await registrationOf(tx, matchId, player.id);
-    if (reg?.status === "CONFIRMED") return { content: "✅ You're already in this game." };
-    if (reg?.status === "PENDING") return payPrompt(match, reg.hold_expires_at!, !!reg.offered_at, reg.checkout_url);
+    const spots = people !== undefined ? partyOf(people) : reg && reg.status !== "CANCELLED" ? reg.party_size : 1;
+    if (reg?.status === "CONFIRMED") {
+      return { content: `✅ You're already in this game${withFriends(reg.party_size)}.${spots !== reg.party_size ? " You can't change how many people after paying." : ""}` };
+    }
+    if (reg?.status === "PENDING") {
+      const current = payPrompt(match, reg.hold_expires_at!, !!reg.offered_at, reg.checkout_url, reg.party_size);
+      if (spots === reg.party_size) return current;
+      // A different number of people: swap the hold for a new one, if the new number fits.
+      const free = match.max_players - (await takenSpots(tx, matchId)) + reg.party_size;
+      if (spots > free) return { ...current, content: `Only ${spotsText(free)} left, so I kept your hold for ${reg.party_size}.\n${current.content}` };
+      if (await endCheckout(tx, match, reg, fx)) return { content: `✅ Your payment for ${spotsText(reg.party_size)} already went through, so you're in.` };
+    }
     if (reg?.status === "WAITLIST") {
-      return { content: `📋 You're #${await waitlistPosition(tx, matchId, player.id)} on the waitlist. I'll DM you if a spot opens.` };
+      if (spots !== reg.party_size) {
+        // Keep their place in line with the new number; a smaller group may fit right away.
+        await tx`UPDATE registrations SET party_size = ${spots} WHERE id = ${reg.id}`;
+        fx.changed = true;
+        await offerFreeSpots(tx, match, fx);
+        const now = await registrationOf(tx, matchId, player.id);
+        if (now?.status === "PENDING") {
+          fx.offers = fx.offers.filter((id) => id !== player.id); // they get the Pay button here instead of a DM
+          return payPrompt(match, now.hold_expires_at!, true, now.checkout_url, now.party_size);
+        }
+      }
+      return { content: `📋 You're #${await waitlistPosition(tx, matchId, player.id)} on the waitlist${withFriends(spots)}. I'll DM you if ${spots > 1 ? "enough spots open" : "a spot opens"}.` };
     }
 
-    const full = (await takenSpots(tx, matchId)) >= match.max_players;
-    const holdUntil = full ? null : minutesFromNow(HOLD_MINUTES);
+    const free = match.max_players - (await takenSpots(tx, matchId)) + (reg?.status === "PENDING" ? reg.party_size : 0);
+    const fits = spots <= free;
+    const holdUntil = fits ? minutesFromNow(HOLD_MINUTES) : null;
     await tx`
-      INSERT INTO registrations (match_id, discord_user_id, discord_username, status, hold_expires_at, created_at)
-      VALUES (${matchId}, ${player.id}, ${player.name}, ${full ? "WAITLIST" : "PENDING"}, ${holdUntil}, ${new Date()})
+      INSERT INTO registrations (match_id, discord_user_id, discord_username, status, hold_expires_at, created_at, party_size)
+      VALUES (${matchId}, ${player.id}, ${player.name}, ${fits ? "PENDING" : "WAITLIST"}, ${holdUntil}, ${new Date()}, ${spots})
       ON CONFLICT (match_id, discord_user_id) DO UPDATE SET
         discord_username = EXCLUDED.discord_username, status = EXCLUDED.status, hold_expires_at = EXCLUDED.hold_expires_at,
-        created_at = EXCLUDED.created_at, offered_at = NULL, paid_at = NULL, left_at = NULL,
+        created_at = EXCLUDED.created_at, party_size = EXCLUDED.party_size, offered_at = NULL, paid_at = NULL, left_at = NULL,
         stripe_session_id = NULL, checkout_url = NULL`;
     fx.changed = true;
-    if (full) fx.logs.push(`📋 <@${player.id}> joined the waitlist for Match #${matchId}`);
-    if (!full) return payPrompt(match, holdUntil!, false, await attachCheckout(tx, match, player.id, holdUntil!));
+    if (fits) return payPrompt(match, holdUntil!, false, await attachCheckout(tx, match, player.id, holdUntil!, spots), spots);
+    fx.logs.push(`📋 <@${player.id}> joined the waitlist for Match #${matchId}${withFriends(spots).replace("you", "with")}`);
+    const position = await waitlistPosition(tx, matchId, player.id);
     return {
-      content: `📋 The game is full. You're **#${await waitlistPosition(tx, matchId, player.id)} on the waitlist**. If a spot opens I'll DM you and hold it for ${OFFER_MINUTES} minutes.`,
+      content:
+        free > 0
+          ? `📋 Only ${spotsText(free)} left, so you're **#${position} on the waitlist**${withFriends(spots)}. To take ${free === 1 ? "the open spot" : "the open spots"} now, press **Bring friends** on the game and pick fewer people.`
+          : `📋 The game is full. You're **#${position} on the waitlist**${withFriends(spots)}. If ${spots > 1 ? "enough spots open" : "a spot opens"} I'll DM you and hold ${spots > 1 ? "them" : "it"} for ${OFFER_MINUTES} minutes.`,
     };
   });
+}
+
+/** Bring friends on the lobby: asks how many people, the player included. Each button claims that many spots. */
+export async function partyPicker(matchId: number): Promise<Result> {
+  const [match] = await sql<Match[]>`SELECT * FROM matches WHERE match_id = ${matchId}`;
+  if (!match) return { content: "That game doesn't exist any more." };
+  if (match.status !== "OPEN" || started(match)) return { content: closedText(match) };
+  return {
+    content: lines(
+      `👥 **How many people, including you?** ${title(match)}, ${when(match)}.`,
+      `You pay for everyone (${money(match.checkout_price_cents)} each). Your friends don't need Discord.`,
+    ),
+    components: [
+      {
+        type: 1,
+        components: [1, 2, 3, 4].map((n) => ({
+          type: 2,
+          style: n === 1 ? 2 : 1,
+          label: `${n === 1 ? "Just me" : `${n} people`} · ${money(match.checkout_price_cents * n)}`,
+          custom_id: `claim:${matchId}:${n}`,
+        })),
+      },
+    ],
+  };
 }
 
 /** The test Pay button (only shown when Stripe isn't set up): records a MOCK payment. */
@@ -303,18 +374,19 @@ export function pay(matchId: number, player: Player): Promise<Result> {
         components: [],
       };
     }
-    if (stripeEnabled()) return payPrompt(match, reg.hold_expires_at!, !!reg.offered_at, reg.checkout_url); // real payments are on
+    if (stripeEnabled()) return payPrompt(match, reg.hold_expires_at!, !!reg.offered_at, reg.checkout_url, reg.party_size); // real payments are on
 
-    const amount = match.checkout_price_cents;
+    const spots = reg.party_size;
+    const amount = match.checkout_price_cents * spots;
     await tx`
-      INSERT INTO payments (match_id, discord_user_id, kind, amount_cents, provider, reference)
-      VALUES (${matchId}, ${player.id}, 'PAYMENT', ${amount}, 'MOCK', ${`mock_${randomUUID()}`})`;
+      INSERT INTO payments (match_id, discord_user_id, kind, amount_cents, provider, reference, spots)
+      VALUES (${matchId}, ${player.id}, 'PAYMENT', ${amount}, 'MOCK', ${`mock_${randomUUID()}`}, ${spots})`;
     await tx`
       UPDATE registrations SET status = 'CONFIRMED', hold_expires_at = NULL, paid_at = ${new Date()}
       WHERE match_id = ${matchId} AND discord_user_id = ${player.id}`;
     fx.changed = true;
-    fx.logs.push(`💳 <@${player.id}> paid ${money(amount)} for Match #${matchId} (test payment)`);
-    return { content: receipt(match, amount), components: leaveButton(match) };
+    fx.logs.push(`💳 <@${player.id}> paid ${money(amount)} for ${spotsText(spots)} in Match #${matchId} (test payment)`);
+    return { content: receipt(match, amount, spots), components: leaveButton(match) };
   });
 }
 
@@ -334,7 +406,7 @@ export function leave(matchId: number, player: Player): Promise<Result> {
       fx.logs.push(`👋 <@${player.id}> ${reg.status === "WAITLIST" ? "left the waitlist" : "gave up their hold"} on Match #${matchId}`);
       await offerFreeSpots(tx, match, fx);
       return {
-        content: reg.status === "WAITLIST" ? "👋 You're off the waitlist." : "👋 Spot released. You weren't charged.",
+        content: reg.status === "WAITLIST" ? "👋 You're off the waitlist." : `👋 ${reg.party_size > 1 ? "Spots" : "Spot"} released. You weren't charged.`,
         components: [],
       };
     }
@@ -344,7 +416,7 @@ export function leave(matchId: number, player: Player): Promise<Result> {
     const paid = (await latestPayment(tx, matchId, player.id))?.amount_cents ?? 0;
     const refund = Math.max(0, paid - cancellationFeeCents(paid));
     return {
-      content: `Leave ${title(match)}, ${torontoLabel(new Date(match.kickoff_time))}? You'll get **${money(refund)}** back (your ${money(paid)} minus a ${money(paid - refund)} cancellation fee).`,
+      content: `Leave ${title(match)}, ${torontoLabel(new Date(match.kickoff_time))}?${reg.party_size > 1 ? ` This gives up all ${reg.party_size} of your spots.` : ""} You'll get **${money(refund)}** back (your ${money(paid)} minus a ${money(paid - refund)} cancellation fee).`,
       components: [
         {
           type: 1,
@@ -371,7 +443,7 @@ export function leaveConfirmed(matchId: number, player: Player): Promise<Result>
     const paid = payment?.amount_cents ?? 0;
     const refund = Math.max(0, paid - cancellationFeeCents(paid));
     if (payment) await refundPayment(tx, matchId, player.id, payment, refund, "leave");
-    fx.logs.push(`👋 <@${player.id}> left Match #${matchId}: refunded ${money(refund)}, kept ${money(paid - refund)} cancellation fee`);
+    fx.logs.push(`👋 <@${player.id}> left Match #${matchId}${reg.party_size > 1 ? ` with ${spotsText(reg.party_size)}` : ""}: refunded ${money(refund)}, kept ${money(paid - refund)} cancellation fee`);
     await tx`
       UPDATE registrations SET status = 'CANCELLED', paid_at = NULL, left_at = ${new Date()}
       WHERE match_id = ${matchId} AND discord_user_id = ${player.id}`;
@@ -406,8 +478,9 @@ export async function sweep(): Promise<number> {
       m.kickoff_time <= ${new Date()}
       OR EXISTS (SELECT 1 FROM registrations r WHERE r.match_id = m.match_id AND r.status = 'PENDING'
                  AND (r.hold_expires_at <= ${new Date()} OR r.stripe_session_id IS NOT NULL))
-      OR (EXISTS (SELECT 1 FROM registrations r WHERE r.match_id = m.match_id AND r.status = 'WAITLIST')
-          AND (SELECT count(*) FROM registrations r WHERE r.match_id = m.match_id AND r.status IN ('CONFIRMED', 'PENDING')) < m.max_players)
+      OR EXISTS (SELECT 1 FROM registrations w WHERE w.match_id = m.match_id AND w.status = 'WAITLIST'
+                 AND w.party_size <= m.max_players - (SELECT coalesce(sum(r.party_size), 0) FROM registrations r
+                                                      WHERE r.match_id = m.match_id AND r.status IN ('CONFIRMED', 'PENDING')))
     )`;
   for (const { match_id } of due) {
     await withGame(match_id, async (tx, match, fx) => {
@@ -428,7 +501,7 @@ export async function sweep(): Promise<number> {
 /** Everyone still on the game (paid, holding a spot or waitlisted), in roster order. */
 export function rosterOf(matchId: number) {
   return sql<Registration[]>`
-    SELECT discord_user_id, discord_username, status, hold_expires_at, offered_at, paid_at FROM registrations
+    SELECT discord_user_id, discord_username, status, hold_expires_at, offered_at, paid_at, party_size FROM registrations
     WHERE match_id = ${matchId} AND status <> 'CANCELLED'
     ORDER BY coalesce(paid_at, created_at)`;
 }
@@ -488,11 +561,11 @@ async function offerSpot(match: Match, userId: string) {
     SELECT * FROM registrations WHERE match_id = ${match.match_id} AND discord_user_id = ${userId}`;
   try {
     const dm = await discord<{ id: string }>("POST", "/users/@me/channels", { recipient_id: userId });
-    await discord("POST", `/channels/${dm.id}/messages`, payPrompt(match, reg.hold_expires_at!, true, (reg as Reg).checkout_url));
+    await discord("POST", `/channels/${dm.id}/messages`, payPrompt(match, reg.hold_expires_at!, true, (reg as Reg).checkout_url, reg.party_size));
   } catch {
     // DMs turned off: mention them in the commands channel instead. Claim & Pay on the game shows them the Pay button.
     await discord("POST", `/channels/${commandsChannelId()}/messages`, {
-      content: `<@${userId}> a spot opened up in **Match #${match.match_id}**! Press **Claim & Pay** on the game by <t:${unix(reg.hold_expires_at!)}:t> to take it.`,
+      content: `<@${userId}> ${reg.party_size > 1 ? `${reg.party_size} spots` : "a spot"} opened up in **Match #${match.match_id}**! Press **Claim & Pay** on the game by <t:${unix(reg.hold_expires_at!)}:t> to take it.`,
       allowed_mentions: { users: [userId] },
     }).catch((err) => console.error("Couldn't tell a waitlisted player about their spot", err));
   }
@@ -521,25 +594,27 @@ export async function rosterReport(matchId: number): Promise<string> {
   const totalIn = sums.reduce((s, m) => s + m.paid, 0);
   const totalOut = sums.reduce((s, m) => s + m.refunded, 0);
   const { hostFeeCents: hostFee } = feesFor(match.base_price_cents, match.checkout_price_cents);
+  const people = (rows: Row[]) => rows.reduce((n, r) => n + r.party_size, 0);
+  const paidSpots = people(paid);
 
   return [
     `**Match #${matchId}** · ${title(match)} · ${torontoLabel(new Date(match.kickoff_time))} · ${match.status.toLowerCase()}`,
     ``,
-    `✅ **Paid (${paid.length}/${match.max_players})**`,
+    `✅ **Paid (${paidSpots}/${match.max_players})**`,
     list(paid, (r, i) => {
       const m = byUser.get(r.discord_user_id);
-      return `${i + 1}. <@${r.discord_user_id}> · paid ${money(m?.paid ?? 0)}${m?.refunded ? `, ${money(m.refunded)} refunded from an earlier spot` : ""}`;
+      return `${i + 1}. <@${r.discord_user_id}>${plusFriends(r.party_size)} · paid ${money(m?.paid ?? 0)}${m?.refunded ? `, ${money(m.refunded)} refunded from an earlier spot` : ""}`;
     }),
-    `⏳ **Holding a spot (${holding.length})**`,
-    list(holding, (r) => `<@${r.discord_user_id}> · ${r.offered_at ? "offered from waitlist" : "paying"}, until <t:${unix(r.hold_expires_at!)}:t>`),
-    `📋 **Waitlist (${waiting.length})**`,
-    list(waiting, (r, i) => `${i + 1}. <@${r.discord_user_id}>`),
+    `⏳ **Holding (${people(holding)})**`,
+    list(holding, (r) => `<@${r.discord_user_id}>${plusFriends(r.party_size)} · ${r.offered_at ? "offered from waitlist" : "paying"}, until <t:${unix(r.hold_expires_at!)}:t>`),
+    `📋 **Waitlist (${people(waiting)})**`,
+    list(waiting, (r, i) => `${i + 1}. <@${r.discord_user_id}>${plusFriends(r.party_size)}`),
     `👋 **Left (${gone.length})**`,
     list(gone, (r) => `<@${r.discord_user_id}> · refunded ${money(byUser.get(r.discord_user_id)?.refunded ?? 0)}`),
     ``,
     `💵 Collected **${money(totalIn - totalOut)}** (${money(totalIn)} in, ${money(totalOut)} refunded) · field costs ${money(match.field_cost_cents)}`,
-    `🎩 Host fee for <@${match.created_by}>: **${money(hostFee * paid.length)}** (${money(hostFee)} × ${paid.length} paid)`,
-    await payoutLine(matchId, match.created_by, new Date(match.kickoff_time), paid.length),
+    `🎩 Host fee for <@${match.created_by}>: **${money(hostFee * paidSpots)}** (${money(hostFee)} × ${paidSpots} paid)`,
+    await payoutLine(matchId, match.created_by, new Date(match.kickoff_time), paidSpots),
     !stripeEnabled() ? "-# Test mode: no real money moved." : stripeTestMode() ? "-# Stripe test mode: no real money moved." : "",
   ].join("\n");
 }
@@ -550,7 +625,7 @@ export async function cancelPreview(matchId: number): Promise<{ match: Match; pa
   if (!match) return null;
   const [row] = await sql<{ paid_players: number; refund: number; others: number }[]>`
     SELECT
-      (SELECT count(*)::int FROM registrations WHERE match_id = ${matchId} AND status = 'CONFIRMED') AS paid_players,
+      (SELECT coalesce(sum(party_size), 0)::int FROM registrations WHERE match_id = ${matchId} AND status = 'CONFIRMED') AS paid_players,
       (SELECT coalesce(sum(lp.amount_cents), 0)::int FROM registrations r
          JOIN LATERAL (SELECT amount_cents FROM payments p WHERE p.match_id = r.match_id AND p.discord_user_id = r.discord_user_id
                        AND p.kind = 'PAYMENT' ORDER BY p.id DESC LIMIT 1) lp ON true

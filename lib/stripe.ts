@@ -51,23 +51,23 @@ export interface CheckoutSession {
   payment_status: "paid" | "unpaid" | "no_payment_required";
   payment_intent: string | null;
   amount_total: number | null;
-  metadata: { match_id?: string; discord_user_id?: string };
+  metadata: { match_id?: string; discord_user_id?: string; spots?: string };
 }
 
 /**
- * A Stripe Checkout page for one player's spot. Stripe needs at least 30 minutes before a session
- * expires on its own; NasorAI expires it sooner itself when the hold runs out.
+ * A Stripe Checkout page for one player's spots (theirs plus any friends'), at amountCents each. Stripe needs at
+ * least 30 minutes before a session expires on its own; NasorAI expires it sooner itself when the hold runs out.
  */
-export function createCheckout(opts: { matchId: number; userId: string; amountCents: number; description: string; holdKey: string }) {
+export function createCheckout(opts: { matchId: number; userId: string; amountCents: number; spots: number; description: string; holdKey: string }) {
   return stripe<CheckoutSession>(
     "POST",
     "/checkout/sessions",
     {
       mode: "payment",
-      line_items: { 0: { quantity: 1, price_data: { currency: "cad", unit_amount: opts.amountCents, product_data: { name: opts.description } } } },
+      line_items: { 0: { quantity: opts.spots, price_data: { currency: "cad", unit_amount: opts.amountCents, product_data: { name: opts.description } } } },
       client_reference_id: `${opts.matchId}:${opts.userId}`,
-      metadata: { match_id: opts.matchId, discord_user_id: opts.userId },
-      payment_intent_data: { metadata: { match_id: opts.matchId, discord_user_id: opts.userId } },
+      metadata: { match_id: opts.matchId, discord_user_id: opts.userId, spots: opts.spots },
+      payment_intent_data: { metadata: { match_id: opts.matchId, discord_user_id: opts.userId, spots: opts.spots } },
       success_url: `${SITE_URL}/api/paid?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${SITE_URL}/api/paid?session_id={CHECKOUT_SESSION_ID}&cancelled=1`,
       expires_at: Math.floor(Date.now() / 1000) + 31 * 60,

@@ -34,4 +34,5 @@ export interface Registration {
   hold_expires_at: Date | null;
   offered_at: Date | null;
   paid_at: Date | null;
+  party_size: number; // spots this player holds or paid for: themselves plus up to 3 friends
 }

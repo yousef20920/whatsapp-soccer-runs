@@ -79,7 +79,7 @@ export function parseReserveCommand(interaction: Interaction): ReserveRequest | 
  * organizer the Active Mississauga links to book it. NasorAI never books or pays itself.
  * Runs after a deferred reply.
  */
-export async function reserve(interaction: Interaction, request: ReserveRequest | string): Promise<void> {
+export async function reserve(interaction: Interaction, request: ReserveRequest | string): Promise<number | undefined> {
   const reply = (content: string) => editReply(interaction, { content, allowed_mentions: { parse: [] } });
   if (!isHost(interaction)) return void (await reply("Only hosts and organizers can reserve fields."));
   if (typeof request === "string") return void (await reply(request));
@@ -138,4 +138,5 @@ export async function reserve(interaction: Interaction, request: ReserveRequest 
     ].join("\n"),
   );
   await botLog(`📝 <@${interaction.member!.user.id}> reserved Draft Match #${match.match_id}: ${venue.name} ${court}, ${dayLabel(ymd)} ${shortTime(startMinute)}, ${money(cost.totalCents)} total`);
+  return match.match_id;
 }

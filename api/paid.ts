@@ -1,5 +1,7 @@
 import { settleCheckout } from "../lib/roster.js";
 import { torontoLabel } from "../lib/time.js";
+import { sessionUser } from "../lib/app.js";
+import { SITE_URL } from "../lib/stripe.js";
 
 // Stripe sends players here after Checkout (paid or cancelled). NasorAI checks the payment with Stripe itself,
 // so this page can't be faked by editing the link.
@@ -8,6 +10,11 @@ export async function GET(request: Request): Promise<Response> {
   const sessionId = url.searchParams.get("session_id") ?? "";
   const cancelled = url.searchParams.has("cancelled");
   const { state, match } = sessionId.startsWith("cs_") ? await settleCheckout(sessionId) : { state: "unknown" as const, match: undefined };
+  // Signed in to the web app in this browser: go back there and show the result.
+  if (sessionUser(request)) {
+    const shown = state === "unknown" || state === "unpaid" ? (cancelled ? "cancelled" : state) : state;
+    return Response.redirect(`${SITE_URL}/app/?paid=${shown}${match ? `&match=${match.match_id}` : ""}`, 303);
+  }
   const game = match ? `${match.facility_name} · ${match.court_name}, ${torontoLabel(new Date(match.kickoff_time))}` : "";
 
   const [icon, heading, text] =

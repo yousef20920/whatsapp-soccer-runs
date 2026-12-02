@@ -7,7 +7,7 @@ import { invitePollVoters, pollForDay } from "./polls.js";
 import { money, priceFor } from "./pricing.js";
 import { addDays, dateChoices, dayLabel, parseDate, parseTime, resolveDate, shortTime, torontoLabel, torontoToDate, torontoToday } from "./time.js";
 import { findSlots, loadAvailability, type Size } from "./availability.js";
-import { bookingLink, dimensions, type Format, FORMATS } from "./venues.js";
+import { bookingLink, dimensions, type Format, FORMATS, LINK_ONLY_VENUES } from "./venues.js";
 import { reserveButtonId } from "./reserve.js";
 
 type Reply = { content: string; flags?: number };
@@ -15,9 +15,9 @@ type Reply = { content: string; flags?: number };
 const DEFAULT_MAX_PLAYERS = 18;
 const DEFAULT_DURATION_MINUTES = 60;
 
-/** /newgame: creates a DRAFT match. Players can't see or pay for it until /confirm. */
+/** /newgame: a game at any field the host booked themselves (Milton, a school...). Saved as a DRAFT until /confirm. */
 export async function newGame(interaction: Interaction): Promise<Reply> {
-  if (!isOrganizer(interaction)) return privateReply("Only organizers can create games.");
+  if (!isHost(interaction)) return privateReply("Only hosts and organizers can create games.");
 
   const facility = option<string>(interaction, "facility")!.trim();
   const court = option<string>(interaction, "court")!.trim();
@@ -47,7 +47,7 @@ export async function newGame(interaction: Interaction): Promise<Reply> {
       `📝 **Draft Match #${match.match_id}** created (players can't see it yet).`,
       `**${facility} · ${court}**, ${torontoLabel(kickoff)}, ${duration} min, ${maxPlayers} players`,
       `Field ${money(fieldCostCents)} → **${money(checkoutCents)} per player** (${money(baseCents)} field + ${money(stripeCents)} card fee + ${money(hostFeeCents)} host fee)`,
-      `Once the field is booked, run \`/confirm match:${match.match_id}\` to post it in #games.`,
+      `Check every detail: players see the venue, field, day and time. Then run \`/confirm match:${match.match_id}\` to post it in #games.`,
     ].join("\n"),
   );
 }
@@ -122,40 +122,45 @@ const DEFAULT_DAYS = 7;
 const MAX_SLOTS_SHOWN = 25; // Discord allows 25 fields and 25 buttons per message
 const EMBED_CHAR_BUDGET = 5600; // Discord allows 6000 characters per message's embeds; keep some room
 
-/**
- * /available: open Mississauga turf with total cost and per-player price. Anyone can run it and the
- * list is posted for everyone, but the same unchanged list is never posted twice in a channel.
- * Runs after a private deferred reply, which carries errors and "no changes" notes.
- */
-export async function available(interaction: Interaction): Promise<void> {
-  const reply = (body: object) => editReply(interaction, { allowed_mentions: { parse: [] }, ...body });
+export interface OpeningSearch {
+  format?: string;
+  length?: number;
+  players?: number;
+  after?: string;
+  where?: string;
+  from?: string;
+  to?: string;
+}
 
-  const format = (option<string>(interaction, "format") ?? "9v9") as Format;
+/** Finds open turf for /available and the web app. Returns a message to show instead when the search can't run. */
+export async function searchOpenings(o: OpeningSearch) {
+  const format = (o.format ?? "9v9") as Format;
   const { size, perSide } = FORMATS[format] ?? FORMATS["9v9"];
-  const length = option<number>(interaction, "length") ?? DEFAULT_DURATION_MINUTES;
-  const players = option<number>(interaction, "players") ?? perSide * 2;
-  const afterText = option<string>(interaction, "after") ?? "5pm";
+  const length = o.length ?? DEFAULT_DURATION_MINUTES;
+  const players = o.players ?? perSide * 2;
   // Domes count as indoor: the City lists each dome as its own indoor fields and closes them while the
   // dome is down for summer, when the outdoor field underneath opens instead. So this holds all year.
-  const whereOption = option<string>(interaction, "where");
-  const where = whereOption === "indoor" || whereOption === "outdoor" ? whereOption : "both";
-  const fromText = option<string>(interaction, "from");
-  const toText = option<string>(interaction, "to");
+  const where: "indoor" | "outdoor" | "both" = o.where === "indoor" || o.where === "outdoor" ? o.where : "both";
 
-  const after = parseTime(afterText);
-  if (!after) return void (await reply({ content: "I couldn't read that time. Use something like 5pm or 17:00." }));
+  const after = parseTime(o.after ?? "5pm");
+  if (!after) return { error: "I couldn't read that time. Use something like 5pm or 17:00." };
   const afterMinute = after[0] * 60 + after[1];
 
   // Dates: from (default tomorrow) to (default a week later), inside the online booking window.
+  // Today is in the pickers so nobody thinks it's missing, but the City lists nothing for it: skip it with a note.
+  const today = torontoToday();
   const { first, last } = bookingWindow();
-  const from = fromText ? resolveDate(fromText, first, last) : first;
-  if (!from) return void (await reply({ content: `I couldn't read the from date "${fromText}". Pick one from the list.` }));
-  const to = toText ? resolveDate(toText, first, last) : minDate(addDays(from, DEFAULT_DAYS - 1), last);
-  if (!to) return void (await reply({ content: `I couldn't read the to date "${toText}". Pick one from the list.` }));
+  let from = o.from ? resolveDate(o.from, today, last) : first;
+  if (!from) return { error: `I couldn't read the from date "${o.from}". Pick one from the list.` };
+  const sameDay = from === today;
+  if (sameDay) from = first;
+  const to = o.to ? resolveDate(o.to, today, last) : minDate(addDays(from, DEFAULT_DAYS - 1), last);
+  if (!to) return { error: `I couldn't read the to date "${o.to}". Pick one from the list.` };
+  if (to === today) return { error: SAME_DAY_NOTE };
   if (from < first || to > last) {
-    return void (await reply({ content: `Online booking only covers ${dayLabel(first)} to ${dayLabel(last)} (at least 24 hours and at most 30 days ahead).` }));
+    return { error: `Online booking only covers ${dayLabel(first)} to ${dayLabel(last)} (at least 24 hours and at most 30 days ahead).` };
   }
-  if (to < from) return void (await reply({ content: `The to date (${dayLabel(to)}) is before the from date (${dayLabel(from)}).` }));
+  if (to < from) return { error: `The to date (${dayLabel(to)}) is before the from date (${dayLabel(from)}).` };
   const dates: string[] = [];
   for (let ymd = from; ymd <= to; ymd = addDays(ymd, 1)) dates.push(ymd);
 
@@ -165,12 +170,42 @@ export async function available(interaction: Interaction): Promise<void> {
       .filter((slot) => where === "both" || (where === "outdoor") === !!slot.venue.outdoor)
       .map((slot) => ({ ymd, slot })),
   );
+  return { format, size, length, players, afterMinute, where, from, to, dates, snapshot, found, sameDay };
+}
+
+/** The City's site shows nothing less than 24 hours ahead, so same-day fields can only be found and booked by phone. */
+export const SAME_DAY_NOTE =
+  "The City doesn't show same-day fields online, so I can't see what's open today. To book a field for today, call the City at 905-615-4100.";
+
+/**
+ * /available: open Mississauga turf with total cost and per-player price. Anyone can run it and the
+ * list is posted for everyone, but the same unchanged list is never posted twice in a channel.
+ * Runs after a private deferred reply, which carries errors and "no changes" notes.
+ */
+export async function available(interaction: Interaction): Promise<void> {
+  const reply = (body: object) => editReply(interaction, { allowed_mentions: { parse: [] }, ...body });
+
+  const search = await searchOpenings({
+    format: option<string>(interaction, "format"),
+    length: option<number>(interaction, "length"),
+    players: option<number>(interaction, "players"),
+    after: option<string>(interaction, "after"),
+    where: option<string>(interaction, "where"),
+    from: option<string>(interaction, "from"),
+    to: option<string>(interaction, "to"),
+  });
+  if ("error" in search) return void (await reply({ content: search.error }));
+  const { format, size, length, players, afterMinute, where, from, to, dates, snapshot, found, sameDay } = search;
   const sizeLabel = { quarter: "Quarter field", half: "Half field", full: "Full field" }[size];
 
   // One short card per start time, earliest first. Venue size and links go once in the description.
   const fieldLabel = { both: sizeLabel.toLowerCase(), indoor: `${sizeLabel.toLowerCase()} · indoor only`, outdoor: "full outdoor field · outdoor only" }[where];
   const header = `${format} · ${fieldLabel} · ${length} min · after ${shortTime(afterMinute)} EST · ${players} players`;
   const note = "-# Prices are per player and include HST. Only hosts and organizers can reserve.";
+  // Milton rents through CatchCorner, which we can't read: point to it so hosts know it's an option.
+  const milton =
+    (where === "outdoor" ? "" : `\n-# Also in Milton (book on CatchCorner, times not checked here): ${LINK_ONLY_VENUES.map((v) => `[${v.name}](${v.url})`).join(" · ")}`) +
+    (sameDay ? "\n-# Today isn't listed: the City doesn't show same-day fields online. To book for today, call 905-615-4100." : "");
   const card = ({ ymd, slot: s }: (typeof found)[number], i: number) => ({
     name: `${i + 1}. 📅 ${dayLabel(ymd).replace(",", "")} · 🕐 ${shortTime(s.start)}–${shortTime(s.start + length)} · 📍 ${s.venue.name} ${s.label}`,
     value: `💵 **${money(priceFor(s.cost.totalCents, players).checkoutCents)}/player** · ${s.cost.rate} · [Book](${bookingLink(s.resourceIds[0])})`,
@@ -181,7 +216,7 @@ export async function available(interaction: Interaction): Promise<void> {
   // Show as many as fit in one message.
   const shown: typeof found = [];
   const fields: { name: string; value: string }[] = [];
-  let used = header.length + note.length + 300; // title, footer and the "showing" line
+  let used = header.length + note.length + 450 + (sameDay ? 110 : 0); // title, footer, the "showing" line, Milton links, today note
   const venuesShown = new Set<string>();
   for (const item of found) {
     if (shown.length >= MAX_SLOTS_SHOWN) break;
@@ -207,8 +242,8 @@ export async function available(interaction: Interaction): Promise<void> {
       {
         title: `🔎 ${found.length} open · ${range}`,
         description: found.length
-          ? `${header}\n${venues}\n${note}${more}`
-          : `No ${where === "both" ? "" : `${where} `}openings for ${format} after ${shortTime(afterMinute)}. Try another day, an earlier time, ${where === "both" ? "or a smaller format" : "a smaller format, or indoor and outdoor"}.`,
+          ? `${header}\n${venues}\n${note}${more}${milton}`
+          : `No ${where === "both" ? "" : `${where} `}openings for ${format} after ${shortTime(afterMinute)}. Try another day, an earlier time, ${where === "both" ? "or a smaller format" : "a smaller format, or indoor and outdoor"}.${milton}`,
         color: 0x3498db,
         fields,
         footer: { text: `Asked by ${displayName(interaction)} · Source: Active Mississauga${snapshot.stale ? " · ⚠️ some data may be out of date" : ""} · checked` },
@@ -228,7 +263,7 @@ export async function available(interaction: Interaction): Promise<void> {
   };
 
   // Same search, same openings and prices as the last list in this channel: point to it instead of reposting.
-  const searchKey = [format, length, afterMinute, players, from, to, where].join("|");
+  const searchKey = [format, length, afterMinute, players, from, to, where, sameDay ? "today" : ""].join("|");
   const resultsHash = createHash("sha256")
     .update(JSON.stringify(found.map(({ ymd, slot: s }) => [ymd, s.resourceIds, s.start, s.cost.totalCents])))
     .digest("hex");
@@ -285,18 +320,28 @@ function bookingWindow() {
 
 const minDate = (a: string, b: string) => (a < b ? a : b);
 
-/** Date pickers on /available (from, to) and /reserve (date): bookable days that match what's typed. */
+/**
+ * Date pickers on /available (from, to), /reserve (date) and /poll (day): days that match what's typed. Today is
+ * listed too, marked as phone-only, so nobody thinks the bot lost it; picking it explains how to book same-day.
+ */
 export function dateAutocomplete(interaction: Interaction): { name: string; value: string }[] {
   const focused = interaction.data?.options?.find((o) => o.focused);
   if (!focused) return [];
-  let { first, last } = bookingWindow();
+  const today = torontoToday();
+  const { last } = bookingWindow();
+  let first = today;
   if (focused.name === "to") {
     // Start the "to" list at the chosen "from" day.
     const fromText = option<string>(interaction, "from");
-    const from = fromText ? resolveDate(fromText, first, last) : null;
-    if (from && from >= first && from <= last) first = from;
+    const from = fromText ? resolveDate(fromText, today, last) : null;
+    if (from && from >= today && from <= last) first = from;
   }
-  return dateChoices(String(focused.value ?? ""), first, last);
+  const typed = String(focused.value ?? "").trim().toLowerCase();
+  const choices = dateChoices(typed, first, last);
+  if (first === today && typed && "today".startsWith(typed) && !choices.some((c) => c.value === today)) {
+    choices.unshift({ name: dayLabel(today), value: today });
+  }
+  return choices.slice(0, 25).map((c) => (c.value === today ? { ...c, name: `${c.name} (today, call the City to book)` } : c));
 }
 
 function chunk<T>(items: T[], size: number): T[][] {

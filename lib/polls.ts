@@ -80,7 +80,10 @@ export async function startPoll(interaction: Interaction): Promise<void> {
   const today = torontoToday();
   const first = addDays(today, 1);
   const last = addDays(today, 30);
-  const day = resolveDate(option<string>(interaction, "day") ?? "", first, last);
+  const day = resolveDate(option<string>(interaction, "day") ?? "", today, last);
+  if (day === today) {
+    return void (await reply("Polls are for later days: fields for today can't be booked online. To play today, call the City at 905-615-4100 to book a field."));
+  }
   if (!day || day < first || day > last) return void (await reply(`Pick a day from the list (${dayLabel(first)} to ${dayLabel(last)}).`));
 
   const [existing] = await sql<Poll[]>`SELECT ${POLL_COLUMNS} FROM polls WHERE game_day = ${day} AND status = 'OPEN'`;
@@ -110,7 +113,7 @@ export async function startPoll(interaction: Interaction): Promise<void> {
  * I'm in / Can't make it. Answers after a deferred update, so editing the reply redraws the poll card.
  * The poll row stays locked while the card is redrawn, so quick votes can't overwrite each other's counts.
  */
-export async function vote(interaction: Interaction, pollId: number, answer: "IN" | "OUT"): Promise<void> {
+export async function vote(interaction: Interaction, pollId: number, answer: "IN" | "OUT"): Promise<boolean> {
   const player = playerOf(interaction);
   let reachedGoal: Poll | null = null;
   const closed = await sql.begin(async (tx) => {
@@ -125,11 +128,20 @@ export async function vote(interaction: Interaction, pollId: number, answer: "IN
       await tx`UPDATE polls SET ready_at = now() WHERE poll_id = ${pollId}`;
       reachedGoal = poll;
     }
-    await editReply(interaction, pollMessage(poll, votes));
+    const card = pollMessage(poll, votes);
+    if (!interaction.web) await editReply(interaction, card);
+    else if (poll.message_id) {
+      // Voted in the web app: redraw the card in Discord directly.
+      await discord("PATCH", `/channels/${poll.channel_id}/messages/${poll.message_id}`, card).catch((err) => console.error(`Couldn't redraw Poll #${pollId}`, err));
+    }
     return false;
   });
-  if (closed) return void (await followUpPrivately(interaction, "This poll is closed."));
+  if (closed) {
+    await followUpPrivately(interaction, "This poll is closed.");
+    return false;
+  }
   if (reachedGoal) await tellOrganizers(reachedGoal);
+  return true;
 }
 
 async function tellOrganizers(poll: Poll) {

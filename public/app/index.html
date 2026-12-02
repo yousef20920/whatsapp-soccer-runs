@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>NASORY</title>
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="NASORY">
+<link rel="manifest" href="/app/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/app/app.css?v=9">
+</head>
+<body>
+
+<div id="boot" class="boot"><div class="spinner"></div></div>
+
+<section id="signin" class="signin" hidden>
+  <div class="signin-inner">
+    <div class="signin-brand">
+      <img class="signin-logo" src="/discord-icon.png" alt="" width="76" height="76">
+      <div class="wordmark">NASORY</div>
+      <div class="wordmark-sub">Pickup soccer in Mississauga. Find a game, grab a spot, play.</div>
+    </div>
+    <div class="signin-panel">
+      <form id="nameForm" autocomplete="on">
+        <p class="lead">Sign in with your Discord username. NasorAI sends you a code in Discord.</p>
+        <label><span class="sr">Discord username</span>
+          <input id="nameInput" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Discord username" required minlength="2" maxlength="32">
+        </label>
+        <button class="btn btn-primary btn-block" type="submit">Continue</button>
+      </form>
+      <form id="codeForm" hidden>
+        <p class="lead">Enter the 6-digit code NasorAI sent <b id="codeWho"></b> in Discord.</p>
+        <label><span class="sr">Code</span>
+          <input id="codeInput" class="code-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="6" placeholder="······" required>
+        </label>
+        <button class="btn btn-primary btn-block" type="submit">Sign in</button>
+        <div class="signin-links">
+          <button type="button" class="link" id="resendBtn">Send a new code</button>
+          <button type="button" class="link" id="backBtn">Different name</button>
+        </div>
+      </form>
+      <p class="error" id="signinError" role="alert"></p>
+    </div>
+    <p class="fine">Your username is in Discord under You, below your name.</p>
+  </div>
+</section>
+
+<div id="shell" class="shell" hidden>
+  <header class="bar" id="bar"><div class="bar-title" id="barTitle"></div></header>
+  <main id="view" class="view"></main>
+  <nav class="tabs glass" id="tabs">
+    <div class="side-brand"><img src="/discord-icon.png" alt="" width="34" height="34"><span>NASORY</span></div>
+    <span class="lens" id="lens"></span>
+    <button data-tab="games" aria-label="Games">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.2l3.2 2.3-1.2 3.8h-4l-1.2-3.8z"/><path d="M12 7.2V3.3M15.2 9.5l3.6-1.3M14 13.3l2.3 3.2M10 13.3l-2.3 3.2M8.8 9.5L5.2 8.2"/></svg>
+      <span>Games</span>
+    </button>
+    <button data-tab="fields" aria-label="Fields">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 5v14"/><circle cx="12" cy="12" r="2.6"/><path d="M3 9.5h2.5v5H3M21 9.5h-2.5v5H21"/></svg>
+      <span>Fields</span>
+    </button>
+    <button data-tab="polls" aria-label="Polls">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><path d="M12 3.5v4"/></svg>
+      <span>Polls</span>
+    </button>
+    <button data-tab="host" aria-label="Host" hidden>
+      <svg viewBox="0 0 24 24"><path d="M4 20V10l8-6 8 6v10"/><path d="M9.5 20v-5.5h5V20"/></svg>
+      <span>Host</span>
+    </button>
+    <button class="side-me" id="sideMe" data-act="account" aria-label="Account"></button>
+  </nav>
+</div>
+
+<div class="sheet-wrap" id="sheetWrap" aria-hidden="true">
+  <div class="sheet-backdrop" data-act="close-sheet"></div>
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true">
+    <div class="grabber"><span></span></div>
+    <div class="sheet-body" id="sheetBody"></div>
+  </div>
+</div>
+
+<div class="alert-wrap" id="alertWrap" aria-hidden="true"><div class="alert" id="alert" role="alertdialog"></div></div>
+<div class="toast glass" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/app/app.js?v=9"></script>
+</body>
+</html>

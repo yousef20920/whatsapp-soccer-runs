@@ -157,6 +157,16 @@ export const VENUES: Venue[] = [
   ...OUTDOOR_VENUES,
 ];
 
+/**
+ * Turf in Milton that rents through CatchCorner. We can't see their open times (no public data, and CatchCorner
+ * blocks bots), so /available only links to them. Add live times only with the venue's or CatchCorner's OK.
+ */
+export const LINK_ONLY_VENUES = [
+  // The venues' own "Book now" links.
+  { name: "Milton Stadium", url: "https://www.catchcorner.com/miltonstadium" },
+  { name: "Milton Sports Dome", url: "https://www.catchcorner.com/facility-page/embedded/rental/milton-sports-dome" },
+];
+
 /** "50×64 m", or "~50×64 m" when the pitch size is an estimate. */
 export function dimensions(venue: Venue, size: "quarter" | "half" | "full"): string {
   if (venue.outdoor) return "full outdoor field";

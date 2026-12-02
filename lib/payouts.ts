@@ -86,8 +86,8 @@ export async function hostReady(discordUserId: string): Promise<boolean> {
 export async function sendHostPayouts(): Promise<number> {
   if (!stripeEnabled()) return 0;
   await requestApprovals().catch((err) => console.error("Couldn't ask for payout approval", err));
-  const due = await sql<{ payment_id: number; match_id: number; reference: string; host_id: string; stripe_account_id: string }[]>`
-    SELECT p.id AS payment_id, p.match_id, p.reference, m.created_by AS host_id, h.stripe_account_id
+  const due = await sql<{ payment_id: number; match_id: number; reference: string; spots: number; host_id: string; stripe_account_id: string }[]>`
+    SELECT p.id AS payment_id, p.match_id, p.reference, p.spots, m.created_by AS host_id, h.stripe_account_id
     FROM payments p
     JOIN matches m ON m.match_id = p.match_id
     JOIN hosts h ON h.discord_user_id = m.created_by
@@ -119,7 +119,7 @@ export async function sendHostPayouts(): Promise<number> {
       if (transfer) {
         const key = `${p.host_id}:${p.match_id}`;
         const total = sent.get(key) ?? { hostId: p.host_id, matchId: p.match_id, cents: 0, spots: 0 };
-        sent.set(key, { ...total, cents: total.cents + amount, spots: total.spots + 1 });
+        sent.set(key, { ...total, cents: total.cents + amount, spots: total.spots + p.spots });
       }
     } catch (err) {
       console.error(`Couldn't pay out payment ${p.payment_id}`, err);
@@ -146,7 +146,7 @@ async function requestApprovals(): Promise<void> {
   if (!channelId) return;
   const games = await sql<{ match_id: number; host_id: string; facility_name: string; court_name: string; kickoff_time: Date; spots: number; cents: number; host_ready: boolean }[]>`
     SELECT m.match_id, m.created_by AS host_id, m.facility_name, m.court_name, m.kickoff_time,
-           count(*)::int AS spots, coalesce(sum(p.amount_cents), 0)::int AS cents, bool_or(h.discord_user_id IS NOT NULL) AS host_ready
+           coalesce(sum(p.spots), 0)::int AS spots, coalesce(sum(p.amount_cents), 0)::int AS cents, bool_or(h.discord_user_id IS NOT NULL) AS host_ready
     FROM payments p
     JOIN matches m ON m.match_id = p.match_id
     JOIN registrations r ON r.match_id = p.match_id AND r.discord_user_id = p.discord_user_id
@@ -198,7 +198,8 @@ export async function approvePayout(interaction: Interaction, matchId: number): 
 export async function payoutLine(matchId: number, hostId: string, kickoff: Date, paidSpots: number): Promise<string> {
   if (!stripeEnabled() || !paidSpots) return "";
   const [row] = await sql<{ cents: number; spots: number }[]>`
-    SELECT coalesce(sum(amount_cents), 0)::int AS cents, count(transfer_id)::int AS spots FROM host_payouts WHERE match_id = ${matchId}`;
+    SELECT coalesce(sum(hp.amount_cents), 0)::int AS cents, coalesce(sum(p.spots) FILTER (WHERE hp.transfer_id IS NOT NULL), 0)::int AS spots
+    FROM host_payouts hp JOIN payments p ON p.id = hp.payment_id WHERE hp.match_id = ${matchId}`;
   if (row.spots) return `💸 Sent to <@${hostId}>: **${money(row.cents)}** for ${row.spots} paid spot${row.spots === 1 ? "" : "s"}`;
   const [approval] = await sql<{ approved_at: Date | null }[]>`SELECT approved_at FROM payout_approvals WHERE match_id = ${matchId}`;
   if (kickoff.getTime() <= Date.now() && !approval?.approved_at) return `💸 Waiting for the server owner to approve the payout to <@${hostId}> in #bot-logs.`;

@@ -22,6 +22,8 @@ export interface Interaction {
     custom_id?: string;
     options?: { name: string; type: number; value: string | number | boolean; focused?: boolean }[];
   };
+  /** Set when the NASORY web app runs a command: replies are collected here instead of sent to Discord. */
+  web?: { replies: unknown[] };
 }
 
 interface DiscordUser {
@@ -97,11 +99,13 @@ export async function discord<T = unknown>(method: string, path: string, body?: 
 
 /** Replaces the "NasorAI is thinking…" placeholder of a deferred reply. */
 export function editReply(interaction: Interaction, body: unknown) {
+  if (interaction.web) return Promise.resolve(void interaction.web.replies.push(body));
   return discord("PATCH", `/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, body, false);
 }
 
 /** A private extra message after the first reply (e.g. after a button quietly updated a public card). */
 export function followUpPrivately(interaction: Interaction, content: string, components?: unknown[]) {
+  if (interaction.web) return Promise.resolve(void interaction.web.replies.push({ content }));
   return discord(
     "POST",
     `/webhooks/${interaction.application_id}/${interaction.token}`,
@@ -123,6 +127,7 @@ export async function sendDirectMessage(userId: string, body: { content: string;
 
 /** Removes the private "NasorAI is thinking…" reply once the real answer is posted elsewhere. */
 export function deleteReply(interaction: Interaction) {
+  if (interaction.web) return Promise.resolve(null);
   return discord("DELETE", `/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`, undefined, false);
 }
 

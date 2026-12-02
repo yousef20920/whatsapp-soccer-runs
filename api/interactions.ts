@@ -1,6 +1,6 @@
 import { waitUntil } from "@vercel/functions";
 import { available, cancelPrompt, confirmMatch, dateAutocomplete, mayRunGame, newGame, roster } from "../lib/commands.js";
-import { cancelGame, claim, leave, leaveConfirmed, pay, type Result } from "../lib/roster.js";
+import { cancelGame, claim, leave, leaveConfirmed, partyPicker, pay, type Result } from "../lib/roster.js";
 import { startPoll, vote } from "../lib/polls.js";
 import { parseReserveButton, parseReserveCommand, reserve } from "../lib/reserve.js";
 import { approvePayout, payoutsCommand } from "../lib/payouts.js";
@@ -80,7 +80,7 @@ export async function POST(request: Request): Promise<Response> {
  * leave-yes/stay are on NasorAI's private prompts or DMs, so they update that prompt in place.
  */
 function gameButton(interaction: Interaction): Response {
-  const [action, id] = (interaction.data?.custom_id ?? "").split(":");
+  const [action, id, extra] = (interaction.data?.custom_id ?? "").split(":");
   if (action === "agree-rules") return agreeToRules(interaction);
   if (action === "poll-in" || action === "poll-out") {
     waitUntil(vote(interaction, Number(id), action === "poll-in" ? "IN" : "OUT").catch((err) => console.error("Vote failed", err)));
@@ -146,8 +146,14 @@ function gameButton(interaction: Interaction): Response {
   };
   const onGameCard = !!interaction.guild_id; // the same buttons also appear in DMs (e.g. poll invites, receipts)
   switch (action) {
-    case "claim":
-      return onGameCard ? runInDm(() => claim(matchId, player)) : run(() => claim(matchId, player), false);
+    case "claim": {
+      // claim:ID is Claim & Pay; claim:ID:N is a number picked under Bring friends, which updates that picker in place.
+      const people = extra ? Number(extra) : undefined;
+      if (onGameCard) return runInDm(() => claim(matchId, player, people));
+      return run(() => claim(matchId, player, people), people !== undefined);
+    }
+    case "party":
+      return onGameCard ? runInDm(() => partyPicker(matchId)) : run(() => partyPicker(matchId), false);
     case "leave":
       return onGameCard ? runInDm(() => leave(matchId, player)) : run(() => leave(matchId, player), false);
     case "pay":

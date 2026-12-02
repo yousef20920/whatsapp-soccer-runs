@@ -1,0 +1,13 @@
+{
+  "name": "NASORY",
+  "short_name": "NASORY",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "background_color": "#f2f2f7",
+  "theme_color": "#f2f2f7",
+  "icons": [
+    { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "/discord-icon.png", "sizes": "1024x1024", "type": "image/png", "purpose": "any" }
+  ]
+}
