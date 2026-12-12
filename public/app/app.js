@@ -405,9 +405,13 @@
     const btn = $(`#tabs button[data-tab="${S.tab}"]`);
     if (!btn || !btn.offsetWidth) return;
     // Bottom bar on phones, sidebar on computers: the lens follows the active button either way.
-    $("#lens").style.width = btn.offsetWidth + "px";
-    $("#lens").style.height = btn.offsetHeight + "px";
-    $("#lens").style.transform = `translate(${btn.offsetLeft}px, ${btn.offsetTop}px)`;
+    const lens = $("#lens");
+    const first = !lens.style.transform; // on load, appear in place instead of sliding in
+    if (first) lens.style.transition = "none";
+    lens.style.width = btn.offsetWidth + "px";
+    lens.style.height = btn.offsetHeight + "px";
+    lens.style.transform = `translate(${btn.offsetLeft}px, ${btn.offsetTop}px)`;
+    if (first) requestAnimationFrame(() => requestAnimationFrame(() => (lens.style.transition = "")));
   }
   window.addEventListener("resize", moveLens);
 
@@ -547,11 +551,16 @@
     if (!lead) return html + gettingStarted(h);
     const restMine = mine.filter((g) => g !== lead);
     const rest = games.filter((g) => !g.me && g !== lead);
-    html += `<div class="games-grid"><div class="games-lead">${nextCard(lead, lead.me ? "Your next game" : "Next game")}</div><div class="games-rest">`;
-    if (restMine.length) html += `<div class="list-head"><h2>Your games</h2></div><div class="tiles">${restMine.map(tile).join("")}</div>`;
-    if (rest.length) html += `<div class="list-head"><h2>${mine.length ? "More games" : "Coming up"}</h2><span class="muted small">${plural(rest.length, "game")}</span></div><div class="tiles">${rest.map(tile).join("")}</div>`;
-    html += `</div></div>`;
-    if (h.polls.length) html += `<div class="list-head"><h2>Vote for more days</h2><button class="link" data-act="tab" data-tab="polls">All polls</button></div><div class="tiles poll-list" style="gap:14px">${h.polls.slice(0, 2).map(pollCard).join("")}</div>`;
+    let side = "";
+    if (restMine.length) side += `<div class="list-head"><h2>Your games</h2></div><div class="tiles">${restMine.map(tile).join("")}</div>`;
+    if (rest.length) side += `<div class="list-head"><h2>${mine.length ? "More games" : "Coming up"}</h2><span class="muted small">${plural(rest.length, "game")}</span></div><div class="tiles">${rest.map(tile).join("")}</div>`;
+    const polls = h.polls.length
+      ? `<div class="list-head"><h2>Vote for more days</h2><button class="link" data-act="tab" data-tab="polls">All polls</button></div><div class="tiles poll-list" style="gap:14px">${h.polls.slice(0, 2).map(pollCard).join("")}</div>`
+      : "";
+    // On computers the right column holds the other games, or the polls when this is the only game.
+    const column = side || polls;
+    html += `<div class="games-grid ${column ? "" : "solo"}"><div class="games-lead">${nextCard(lead, lead.me ? "Your next game" : "Next game")}</div>${column ? `<div class="games-rest">${column}</div>` : ""}</div>`;
+    if (side) html += polls;
     return html + `<div class="section-foot" style="text-align:center;margin-top:24px">Leave up to ${S.cfg.leaveCutoffHours} hours before kickoff for a refund, minus a small cancellation fee.</div>`;
   }
 
@@ -610,7 +619,7 @@
         </div>
         <div class="pass-actions">
           <button class="btn btn-secondary" data-act="calendar" data-id="${g.id}">Add to Calendar</button>
-          <a class="btn btn-secondary" href="https://maps.google.com/?q=${encodeURIComponent(g.address || g.venue + " Mississauga")}" target="_blank" rel="noopener">Directions</a>
+          <a class="btn btn-secondary" href="https://maps.google.com/?q=${encodeURIComponent(g.address ? `${g.address}, Mississauga, ON` : g.venue)}" target="_blank" rel="noopener">Directions</a>
         </div>
         ${open && me?.status === "CONFIRMED" ? `<div style="text-align:center;margin-top:4px"><button class="link danger" data-act="leave" data-id="${g.id}">Leave game</button></div>` : ""}`;
     } else if (me?.status === "PENDING") {
@@ -733,6 +742,7 @@
     try {
       const { game, roster, friends } = await get("game", { id });
       if (!detail || detail.id !== id) return;
+      if (game.me) detail.after = null; // the server has caught up with the payment: show what it says from now on
       const scroll = detail.el.querySelector(".detail-scroll");
       const top = scroll.scrollTop;
       detail.game = game;
@@ -1006,7 +1016,7 @@
       ? `<p>On a computer with the <a href="${esc(d.bookerUrl)}" target="_blank" rel="noopener">NasorAI Booker</a> extension, open this link. It fills in the City's form. You tick the waivers, sign and pay.</p>
          <button class="btn btn-tinted btn-small" data-act="copy" data-text="${esc(d.autofill)}">Copy booking link</button>
          ${d.bookLinks.length ? `<p style="margin-top:12px">Or book by hand: ${d.bookLinks.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)}</a>`).join(" · ")}</p>` : ""}`
-      : `<p>Book the field the way you normally do.</p>`;
+      : `<p>Book and pay for the field with the venue, if you haven't yet.</p>`;
     return (
       sheetNav() +
       `<div class="sheet-hero"><span class="chip ${posted ? "green" : "orange"}">${posted ? "Posted" : "Draft · not booked yet"}</span><h2 style="margin-top:10px">${esc(d.venue)}</h2><p>${esc(longDay(ymdOf(new Date(d.kickoff))))} · ${esc(timeOf(d.kickoff))} · ${esc(d.field)}</p></div>
@@ -1022,7 +1032,7 @@
       </div>`, `"You earn" is your host fee if all ${d.players} spots are paid. Players only see the price.`)}
       ${posted ? "" : section("Next", `<div class="group steps">
         <div class="step"><div class="grow"><h4>Book the field</h4>${autofill}</div></div>
-        <div class="step"><div class="grow"><h4>Post the game</h4><p>Once it's booked, post it so players can join and pay. Anyone can still book this slot until you do.</p><button class="btn btn-primary btn-small" data-act="confirm" data-id="${d.id}">Post the game</button></div></div>
+        <div class="step"><div class="grow"><h4>Post the game</h4><p>Once it's booked, post it so players can join and pay.${d.autofill ? " Anyone can still book this slot until you do." : ""}</p><button class="btn btn-primary btn-small" data-act="confirm" data-id="${d.id}">Post the game</button></div></div>
       </div>`)}
       ${d.needsPayouts ? `<div class="section"><div class="status-box blue">${ICON.money}<div style="flex:1"><div class="t">Set up payouts</div><div class="s">Players' payments go to you after kickoff.</div></div><button class="btn btn-small btn-secondary" data-act="payouts">Set up</button></div></div>` : ""}
       <div class="section" style="text-align:center"><button class="link danger" data-act="cancel-game" data-id="${d.id}">${posted ? "Cancel game" : "Delete draft"}</button></div>`
@@ -1444,15 +1454,17 @@
         const r = await post("leave", { id });
         if (!r.confirm) return void toast(plain(r.message));
         const c = r.confirm;
+        const spots = r.game?.me?.people || 1;
         const yes = await ask({
           title: "Leave this game?",
-          text: `You'll get <b>${exact(c.refundCents)}</b> back: your ${exact(c.paidCents)} minus a ${exact(c.feeCents)} cancellation fee.`,
+          text: `${spots > 1 ? `This gives up all ${spots} of your spots. ` : ""}You'll get <b>${exact(c.refundCents)}</b> back: your ${exact(c.paidCents)} minus a ${exact(c.feeCents)} cancellation fee.`,
           ok: "Leave",
           cancel: "Stay in",
           danger: true,
         });
         if (!yes) return;
         await post("leave-confirm", { id });
+        if (detail) detail.after = null;
         toast(`You've left. ${exact(c.refundCents)} is on its way back.`);
         await loadHome();
         refreshDetail();

@@ -1,7 +1,7 @@
 import { confirmMatch, mayRunGame, newGame, searchOpenings } from "../lib/commands.js";
 import { sql, type Match } from "../lib/db.js";
 import { botLog } from "../lib/discord.js";
-import { payoutLine, payoutsCommand, payoutsUrl, hostAccountOf, hostReady } from "../lib/payouts.js";
+import { payoutText, payoutsCommand, payoutsUrl, hostAccountOf, hostReady } from "../lib/payouts.js";
 import { POLL_MIN_PLAYERS, startPoll, vote } from "../lib/polls.js";
 import { cancellationFeeCents, feesFor, LEAVE_CUTOFF_HOURS, priceFor } from "../lib/pricing.js";
 import { tooFast } from "../lib/ratelimit.js";
@@ -339,7 +339,7 @@ const GETS: Record<string, Route> = {
         .filter((r) => r.status === "CANCELLED" && money.get(r.discord_user_id)?.paid)
         .map((r) => ({ name: r.discord_username, refundedCents: money.get(r.discord_user_id)?.refunded ?? 0 })),
       totals: { inCents, outCents, fieldCostCents: match.field_cost_cents, hostFeeCents, hostFeeTotalCents: hostFeeCents * paidSpots, paidSpots },
-      payout: await payoutLine(id, match.created_by, new Date(match.kickoff_time), paidSpots),
+      payout: await payoutText(id, match.created_by, new Date(match.kickoff_time), paidSpots, viewer.id),
       hostId: match.created_by,
     };
   },

@@ -7,17 +7,17 @@ export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const token = url.searchParams.get("t") ?? "";
   const userId = userFromToken(token);
-  if (!userId) return page("⌛", "This link has expired", "Run /payouts in Discord for a new one.");
+  if (!userId) return page("⌛", "This link has expired", "Open Payouts in the NASORY app, or run /payouts in Discord, for a new one.");
 
   if (url.searchParams.has("done")) {
     return (await hostReady(userId))
       ? page("✅", "Payouts are on", "After each game you host, players' payments go to your bank. You can close this tab.")
-      : page("⏳", "Not finished yet", "Stripe still needs a few details. Open the link from /payouts again to pick up where you left off.");
+      : page("⏳", "Not finished yet", "Stripe still needs a few details. Open Payouts in the app, or /payouts in Discord, to pick up where you left off.");
   }
   try {
     const next = await payoutsRedirect(userId, token);
     if ("url" in next) return Response.redirect(next.url, 303);
-    return page("❓", "Start in Discord", "Run /payouts in Discord first, then open its link.");
+    return page("❓", "Set up payouts first", "Open Payouts in the NASORY app, or run /payouts in Discord, then open its link.");
   } catch (err) {
     console.error("Couldn't open Stripe for payouts", err);
     return page("⚠️", "Something went wrong", "Please try again in a minute.");

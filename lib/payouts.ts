@@ -195,14 +195,38 @@ export async function approvePayout(interaction: Interaction, matchId: number): 
 }
 
 /** For /roster: what's been sent to the host so far, or why not. */
-export async function payoutLine(matchId: number, hostId: string, kickoff: Date, paidSpots: number): Promise<string> {
-  if (!stripeEnabled() || !paidSpots) return "";
+type PayoutStatus = { kind: "sent"; cents: number; spots: number } | { kind: "approval" | "setup" | "after" | "sending" };
+
+/** Where a game's money stands for its host, or null when there's nothing to pay out. */
+async function payoutStatus(matchId: number, hostId: string, kickoff: Date, paidSpots: number): Promise<PayoutStatus | null> {
+  if (!stripeEnabled() || !paidSpots) return null;
   const [row] = await sql<{ cents: number; spots: number }[]>`
     SELECT coalesce(sum(hp.amount_cents), 0)::int AS cents, coalesce(sum(p.spots) FILTER (WHERE hp.transfer_id IS NOT NULL), 0)::int AS spots
     FROM host_payouts hp JOIN payments p ON p.id = hp.payment_id WHERE hp.match_id = ${matchId}`;
-  if (row.spots) return `💸 Sent to <@${hostId}>: **${money(row.cents)}** for ${row.spots} paid spot${row.spots === 1 ? "" : "s"}`;
+  if (row.spots) return { kind: "sent", cents: row.cents, spots: row.spots };
   const [approval] = await sql<{ approved_at: Date | null }[]>`SELECT approved_at FROM payout_approvals WHERE match_id = ${matchId}`;
-  if (kickoff.getTime() <= Date.now() && !approval?.approved_at) return `💸 Waiting for the server owner to approve the payout to <@${hostId}> in #bot-logs.`;
-  if (!(await hostReady(hostId))) return `💸 <@${hostId}> hasn't set up payouts yet (\`/payouts\`). The money waits until they do.`;
-  return kickoff.getTime() > Date.now() ? `💸 Paid spots go to <@${hostId}> after kickoff, once the server owner approves.` : `💸 Sending to <@${hostId}> now.`;
+  if (kickoff.getTime() <= Date.now() && !approval?.approved_at) return { kind: "approval" };
+  if (!(await hostReady(hostId))) return { kind: "setup" };
+  return { kind: kickoff.getTime() > Date.now() ? "after" : "sending" };
+}
+
+export async function payoutLine(matchId: number, hostId: string, kickoff: Date, paidSpots: number): Promise<string> {
+  const s = await payoutStatus(matchId, hostId, kickoff, paidSpots);
+  if (!s) return "";
+  if (s.kind === "sent") return `💸 Sent to <@${hostId}>: **${money(s.cents)}** for ${s.spots} paid spot${s.spots === 1 ? "" : "s"}`;
+  if (s.kind === "approval") return `💸 Waiting for the server owner to approve the payout to <@${hostId}> in #bot-logs.`;
+  if (s.kind === "setup") return `💸 <@${hostId}> hasn't set up payouts yet (\`/payouts\`). The money waits until they do.`;
+  return s.kind === "after" ? `💸 Paid spots go to <@${hostId}> after kickoff, once the server owner approves.` : `💸 Sending to <@${hostId}> now.`;
+}
+
+/** The same, worded for the web app: "you" when the host is looking, "the host" for an organizer. */
+export async function payoutText(matchId: number, hostId: string, kickoff: Date, paidSpots: number, viewerId: string): Promise<string> {
+  const s = await payoutStatus(matchId, hostId, kickoff, paidSpots);
+  if (!s) return "";
+  const you = hostId === viewerId;
+  const who = you ? "you" : "the host";
+  if (s.kind === "sent") return `Sent to ${who}: **${money(s.cents)}** for ${s.spots} paid spot${s.spots === 1 ? "" : "s"}.`;
+  if (s.kind === "approval") return `Waiting for the server owner to approve the payout to ${who}.`;
+  if (s.kind === "setup") return you ? "You haven't set up payouts yet. Go to Host, then Payouts. The money waits until you do." : "The host hasn't set up payouts yet. The money waits until they do.";
+  return s.kind === "after" ? `Paid spots go to ${who} after kickoff, once the server owner approves.` : `Sending to ${who} now.`;
 }
